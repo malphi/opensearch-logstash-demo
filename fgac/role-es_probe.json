@@ -1,0 +1,7 @@
+{
+  "cluster_permissions": ["cluster_monitor", "cluster_composite_ops"],
+  "index_permissions": [{
+    "index_patterns": ["es-output-probe*"],
+    "allowed_actions": ["crud", "create_index"]
+  }]
+}

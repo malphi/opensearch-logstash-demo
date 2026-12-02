@@ -1,0 +1,159 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: OpenSearch 3.7 + Logstash 8.7.0 compatibility demo (private only, access via SSM)
+Parameters:
+  LatestAmi:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+Resources:
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.77.0.0/16
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags: [{Key: Name, Value: oslogstash-demo-vpc}]
+  Igw:
+    Type: AWS::EC2::InternetGateway
+  IgwAttach:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: {VpcId: !Ref Vpc, InternetGatewayId: !Ref Igw}
+  PublicSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.77.0.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: false
+      Tags: [{Key: Name, Value: oslogstash-public-nat-only}]
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.77.10.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: false
+      Tags: [{Key: Name, Value: oslogstash-private-a}]
+  PublicRt:
+    Type: AWS::EC2::RouteTable
+    Properties: {VpcId: !Ref Vpc}
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: IgwAttach
+    Properties: {RouteTableId: !Ref PublicRt, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref Igw}
+  PublicRtAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PublicSubnet, RouteTableId: !Ref PublicRt}
+  NatEip:
+    Type: AWS::EC2::EIP
+    Properties: {Domain: vpc}
+  Nat:
+    Type: AWS::EC2::NatGateway
+    Properties: {AllocationId: !GetAtt NatEip.AllocationId, SubnetId: !Ref PublicSubnet}
+  PrivateRt:
+    Type: AWS::EC2::RouteTable
+    Properties: {VpcId: !Ref Vpc}
+  PrivateRoute:
+    Type: AWS::EC2::Route
+    Properties: {RouteTableId: !Ref PrivateRt, DestinationCidrBlock: 0.0.0.0/0, NatGatewayId: !Ref Nat}
+  PrivateRtAssocA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PrivateSubnetA, RouteTableId: !Ref PrivateRt}
+
+  LogstashSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Logstash host - no inbound, SSM only
+      VpcId: !Ref Vpc
+      SecurityGroupEgress: [{IpProtocol: '-1', CidrIp: 0.0.0.0/0}]
+  OpenSearchSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: OpenSearch - HTTPS from Logstash host only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, SourceSecurityGroupId: !Ref LogstashSg}
+
+  MasterSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      GenerateSecretString:
+        SecretStringTemplate: '{"username":"admin"}'
+        GenerateStringKey: password
+        PasswordLength: 20
+        ExcludeCharacters: '"@/\\''`$&|;:{}[]<>()!#%^*?~,= '
+        RequireEachIncludedType: true
+
+  Domain:
+    Type: AWS::OpenSearchService::Domain
+    Properties:
+      DomainName: oslogstash-demo
+      EngineVersion: OpenSearch_3.7
+      ClusterConfig: {InstanceType: t3.medium.search, InstanceCount: 1, ZoneAwarenessEnabled: false}
+      EBSOptions: {EBSEnabled: true, VolumeType: gp3, VolumeSize: 20}
+      VPCOptions:
+        SubnetIds: [!Ref PrivateSubnetA]
+        SecurityGroupIds: [!Ref OpenSearchSg]
+      EncryptionAtRestOptions: {Enabled: true}
+      NodeToNodeEncryptionOptions: {Enabled: true}
+      DomainEndpointOptions: {EnforceHTTPS: true, TLSSecurityPolicy: Policy-Min-TLS-1-2-2019-07}
+      AdvancedSecurityOptions:
+        Enabled: true
+        InternalUserDatabaseEnabled: true
+        MasterUserOptions:
+          MasterUserName: admin
+          MasterUserPassword: !Sub '{{resolve:secretsmanager:${MasterSecret}:SecretString:password}}'
+      AccessPolicies:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {AWS: '*'}
+            Action: 'es:ESHttp*'
+            Resource: !Sub 'arn:aws:es:${AWS::Region}:${AWS::AccountId}:domain/oslogstash-demo/*'
+
+  HostRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: sts:AssumeRole}]
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore]
+      Policies:
+        - PolicyName: read-os-secret
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement: [{Effect: Allow, Action: secretsmanager:GetSecretValue, Resource: !Ref MasterSecret}]
+  HostProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: {Roles: [!Ref HostRole]}
+  LogstashHost:
+    Type: AWS::EC2::Instance
+    DependsOn: PrivateRoute
+    Properties:
+      ImageId: !Ref LatestAmi
+      InstanceType: t3.medium
+      IamInstanceProfile: !Ref HostProfile
+      MetadataOptions: {HttpTokens: required}
+      NetworkInterfaces:
+        - DeviceIndex: '0'
+          SubnetId: !Ref PrivateSubnetA
+          AssociatePublicIpAddress: false
+          GroupSet: [!Ref LogstashSg]
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs: {VolumeSize: 20, VolumeType: gp3, Encrypted: true}
+      Tags: [{Key: Name, Value: oslogstash-logstash-8.7.0}]
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          set -ex
+          dnf install -y jq
+          cd /tmp
+          curl -sSLO https://artifacts.elastic.co/downloads/logstash/logstash-8.7.0-x86_64.rpm
+          rpm -i logstash-8.7.0-x86_64.rpm
+          /usr/share/logstash/bin/logstash-plugin install logstash-output-opensearch > /var/log/plugin-install.log 2>&1
+          touch /var/log/bootstrap-done
+Outputs:
+  DomainEndpoint: {Value: !GetAtt Domain.DomainEndpoint}
+  InstanceId: {Value: !Ref LogstashHost}
+  SecretArn: {Value: !Ref MasterSecret}
+  HostRoleArn: {Value: !GetAtt HostRole.Arn}

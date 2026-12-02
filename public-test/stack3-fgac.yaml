@@ -1,0 +1,27 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: TEMPORARY public-endpoint OpenSearch domain for MCP guide tests (created without fine-grained access control, FGAC enabled later)
+Resources:
+  Domain:
+    Type: AWS::OpenSearchService::Domain
+    Properties:
+      DomainName: oslogstash-public-test3
+      EngineVersion: OpenSearch_3.7
+      ClusterConfig: {InstanceType: t3.small.search, InstanceCount: 1, ZoneAwarenessEnabled: false}
+      EBSOptions: {EBSEnabled: true, VolumeType: gp3, VolumeSize: 10}
+      EncryptionAtRestOptions: {Enabled: true}
+      NodeToNodeEncryptionOptions: {Enabled: true}
+      DomainEndpointOptions: {EnforceHTTPS: true, TLSSecurityPolicy: Policy-Min-TLS-1-2-2019-07}
+      AdvancedSecurityOptions:
+        Enabled: true
+        InternalUserDatabaseEnabled: false
+        MasterUserOptions:
+          MasterUserARN: !Sub 'arn:aws:iam::${AWS::AccountId}:role/Admin'
+      AccessPolicies:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {AWS: !Sub 'arn:aws:iam::${AWS::AccountId}:role/Admin'}
+            Action: 'es:ESHttp*'
+            Resource: !Sub 'arn:aws:es:${AWS::Region}:${AWS::AccountId}:domain/oslogstash-public-test3/*'
+Outputs:
+  DomainEndpoint: {Value: !GetAtt Domain.DomainEndpoint}
